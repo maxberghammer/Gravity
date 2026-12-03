@@ -2,7 +2,9 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace Gravity.SimulationEngine.Implementation.Computations;
 
@@ -11,73 +13,53 @@ internal sealed partial class BarnesHut
 	#region Internal types
 
 	// Highly optimized Barnes–Hut style octree (3D)
-	// - Allocation-light (pooled array-backed nodes)
-	// - No collision collection (acceleration-only)
+	// - Built top-down by stable in-place octant partitioning (no per-body insertion from the root)
+	// - Compact 64-byte nodes, children stored contiguously, empty octants are not materialized
+	// - Bodies are kept in tree (depth-first, Morton-like) order for cache-friendly traversal
+	// - Mass distribution via a single reverse sweep (children always have larger indices than their parent)
 	// - Iterative traversal for CalculateGravity
 	public sealed class Tree
 	{
 		#region Internal types
 
-		/// <summary>
-		/// Inline array of 8 child indices for octree nodes.
-		/// Using InlineArray for O(1) indexed access without switch overhead.
-		/// </summary>
-		[InlineArray(8)]
-		private struct ChildrenArray
-		{
-			#region Fields
-
-#pragma warning disable S1144 // Required by InlineArray
-			private int _element0;
-#pragma warning restore S1144
-
-			#endregion
-		}
-
+		[StructLayout(LayoutKind.Sequential, Size = 64)]
 		private struct Node
 		{
 			#region Fields
 
-			// For aggregated leaf (depth limit), accumulate weighted COM while inserting
-			public double _aggMass;
-			public Vector3D _aggWeightedCom;
-
-			// Leaf payload
-			public Body? _body;
-
-			// 8 Children indices for octree (-1 if none)
-			// Using InlineArray for O(1) indexed access
-#pragma warning disable S3459 // Assigned via indexer in NewNode
-			public ChildrenArray _children;
-#pragma warning restore S3459
-			public Vector3D _com;
-			public int _count; // number of bodies aggregated in this node
-
-			// Mass and center of mass
+			// Center of mass and mass
+			public double _comX;
+			public double _comY;
+			public double _comZ;
 			public double _mass;
 
-			public double _maxX,
-						  _maxY,
-						  _maxZ;
-
-			// 3D Bounds (Left, Top, Front to Right, Bottom, Back)
-			public double _minX,
-						  _minY,
-						  _minZ;
-
-			// Cached squared width for traversal criterion
+			// Cached squared width (max dimension) for traversal criterion
 			public double _widthSq;
 
+			// Radius of the body for single-body leaves, negative otherwise
+			public double _bodyRadius;
+
+			// Internal node: index of the first child node; leaf: index of the first item in _items
+			public int _first;
+
+			// Number of non-empty children (0 for leaves)
+			public int _childCount;
+
+			// Number of bodies in a leaf (> 1 only for aggregated leaves at the depth limit)
+			public int _bodyCount;
+
 			#endregion
+		}
 
-			#region Interface
+		// Reference-free (no GC write barriers when partitioning), body is looked up via _index in _bodies
+		private struct Item
+		{
+			#region Fields
 
-			public readonly bool HasChildren
-				=> _children[0] >= 0;
-
-			[MethodImpl(MethodImplOptions.AggressiveInlining)]
-			public readonly int GetChild(int index)
-				=> _children[index];
+			public double _x;
+			public double _y;
+			public double _z;
+			public int _index;
 
 			#endregion
 		}
@@ -86,10 +68,16 @@ internal sealed partial class BarnesHut
 
 		#region Fields
 
+		private const int _chunkSize = 32; // bodies per parallel work item
 		private const double _epsilonSize = 1e-12; // minimal node size to avoid endless subdivision
 		private const int _maxDepth = 32; // safety bound for degenerate cases
+		private const int _root = 0;
 
-		// Thread-local stack pool to eliminate contention during parallel CalculateGravity calls
+		// Internal nodes only exist up to depth _maxDepth - 1, so the traversal stack never holds more than
+		// 7 pending siblings per level plus the 8 children pushed last.
+		private const int _traversalStackSize = 8 * (_maxDepth + 2);
+
+		// Thread-local stack to eliminate contention during parallel CalculateGravity calls
 		[ThreadStatic] private static int[]? _threadLocalStack;
 
 		private readonly double _maxX,
@@ -100,9 +88,13 @@ internal sealed partial class BarnesHut
 								_minY,
 								_minZ;
 
-		private readonly int _root;
 		private readonly double _theta;
+		private Body[] _bodies;
+		private int _itemCount;
+		private Item[] _items;
 		private Node[] _nodes;
+		private byte[] _octants;
+		private Item[] _scratch;
 		private long _traversalVisitCount;
 
 		#endregion
@@ -118,10 +110,14 @@ internal sealed partial class BarnesHut
 			_maxX = bottomRight.X;
 			_maxY = bottomRight.Y;
 			_maxZ = bottomRight.Z;
-			var initialCapacity = Math.Max(1024, Math.Min(estimatedBodies * 8, 2_000_000));
-			_nodes = ArrayPool<Node>.Shared.Rent(initialCapacity);
-			NodeCount = 0;
-			_root = NewNode(_minX, _minY, _minZ, _maxX, _maxY, _maxZ);
+			var bodyCapacity = Math.Max(16, estimatedBodies);
+			_bodies = ArrayPool<Body>.Shared.Rent(bodyCapacity);
+			_items = ArrayPool<Item>.Shared.Rent(bodyCapacity);
+			_scratch = ArrayPool<Item>.Shared.Rent(bodyCapacity);
+			_octants = ArrayPool<byte>.Shared.Rent(bodyCapacity);
+			_nodes = ArrayPool<Node>.Shared.Rent(Math.Max(64, Math.Min(bodyCapacity * 3, 2_000_000)));
+			Build(_root, 0, 0, _minX, _minY, _minZ, _maxX, _maxY, _maxZ, 0);
+			NodeCount = 1;
 		}
 
 		public Tree(in Vector3D topLeft, in Vector3D bottomRight, double theta)
@@ -144,209 +140,158 @@ internal sealed partial class BarnesHut
 
 		public void AddRange(IReadOnlyList<Body> entities)
 		{
-			var width = Math.Max(_epsilonSize, _maxX - _minX);
-			var height = Math.Max(_epsilonSize, _maxY - _minY);
-			var depth = Math.Max(_epsilonSize, _maxZ - _minZ);
-			var invW = 1.0 / width;
-			var invH = 1.0 / height;
-			var invD = 1.0 / depth;
 			var n = entities.Count;
-			var pool = ArrayPool<(ulong key, Body e)>.Shared;
-			var arr = pool.Rent(n);
+			var total = _itemCount + n;
+			EnsureItemCapacity(total);
 
-			// Compute 3D Morton code for spatial sorting
+			var bodies = _bodies;
+			var items = _items;
+
 			for(var i = 0; i < n; i++)
 			{
-				var p = entities[i].Position;
-				var nx = Math.Clamp((p.X - _minX) * invW, 0.0, 1.0);
-				var ny = Math.Clamp((p.Y - _minY) * invH, 0.0, 1.0);
-				var nz = Math.Clamp((p.Z - _minZ) * invD, 0.0, 1.0);
-				var x = (uint)(nx * (1u << 21)); // 21 bits per dimension for 63-bit Morton code
-				var y = (uint)(ny * (1u << 21));
-				var z = (uint)(nz * (1u << 21));
-				arr[i] = (InterleaveBits3D(x, y, z), entities[i]);
+				var index = _itemCount + i;
+				var body = entities[i];
+				var p = body.Position;
+				bodies[index] = body;
+				ref var item = ref items[index];
+				item._x = p.X;
+				item._y = p.Y;
+				item._z = p.Z;
+				item._index = index;
 			}
 
-			Array.Sort(arr, 0, n, Comparer<(ulong key, Body e)>.Create((a, b) => a.key.CompareTo(b.key)));
-			for(var i = 0; i < n; i++)
-				Insert(_root, arr[i].e, 0);
-			pool.Return(arr);
+			_itemCount = total;
+
+			// (Re)build topology over all bodies added so far
+			NodeCount = 1;
+			MaxDepthReached = 0;
+			Build(_root, 0, _itemCount, _minX, _minY, _minZ, _maxX, _maxY, _maxZ, 0);
 		}
 
 		public void ComputeMassDistribution()
 		{
-			var pool = ArrayPool<(int idx, int state)>.Shared;
-			var stack = pool.Rent(256);
-			var sp = 0;
-			stack[sp++] = (_root, 0);
+			var nodes = _nodes;
+			var items = _items;
+			var bodies = _bodies;
 
-			while(sp > 0)
+			// Children are always allocated after their parent, so a reverse sweep is a valid bottom-up pass
+			for(var idx = NodeCount - 1; idx >= 0; idx--)
 			{
-				(var idx, var state) = stack[--sp];
-				var n = _nodes[idx];
+				ref var n = ref nodes[idx];
 
-				if(state == 0 &&
-				   n.HasChildren)
+				if(n._childCount > 0)
 				{
-					if(sp + 9 >= stack.Length)
+					var mass = 0.0;
+					double wx = 0.0,
+						   wy = 0.0,
+						   wz = 0.0;
+					var end = n._first + n._childCount;
+
+					for(var c = n._first; c < end; c++)
 					{
-						var bigger = pool.Rent(stack.Length * 2);
-						Array.Copy(stack, bigger, sp);
-						pool.Return(stack);
-						stack = bigger;
+						ref var child = ref nodes[c];
+						mass += child._mass;
+						wx += child._comX * child._mass;
+						wy += child._comY * child._mass;
+						wz += child._comZ * child._mass;
 					}
 
-					stack[sp++] = (idx, 1);
-
-					for(var c = 0; c < 8; c++)
-					{
-						var child = n.GetChild(c);
-						if(child >= 0)
-							stack[sp++] = (child, 0);
-					}
+					SetMass(ref n, mass, wx, wy, wz);
+				}
+				else if(n._bodyCount == 1)
+				{
+					ref var item = ref items[n._first];
+					n._mass = bodies[item._index].m;
+					n._comX = item._x;
+					n._comY = item._y;
+					n._comZ = item._z;
 				}
 				else
 				{
-					// Cache width^2 once per node for traversal (use max dimension)
-					var wx = Math.Max(_epsilonSize, n._maxX - n._minX);
-					var wy = Math.Max(_epsilonSize, n._maxY - n._minY);
-					var wz = Math.Max(_epsilonSize, n._maxZ - n._minZ);
-					var w = Math.Max(wx, Math.Max(wy, wz));
-					n._widthSq = w * w;
+					// Aggregated leaf (depth limit) or empty root
+					var mass = 0.0;
+					double wx = 0.0,
+						   wy = 0.0,
+						   wz = 0.0;
+					var end = n._first + n._bodyCount;
 
-					if(n.HasChildren)
+					for(var i = n._first; i < end; i++)
 					{
-						var mass = 0.0;
-						var wcom = Vector3D.Zero;
-						for(var c = 0; c < 8; c++)
-							Accumulate(ref mass, ref wcom, n.GetChild(c));
-						n._mass = mass;
-						n._com = mass > 0.0
-									 ? wcom / mass
-									 : Vector3D.Zero;
-						_nodes[idx] = n;
+						ref var item = ref items[i];
+						var m = bodies[item._index].m;
+						mass += m;
+						wx += item._x * m;
+						wy += item._y * m;
+						wz += item._z * m;
 					}
+
+					if(mass > 0.0)
+						SetMass(ref n, mass, wx, wy, wz);
 					else
-					{
-						if(n._body != null)
-						{
-							n._mass = n._body.m;
-							n._com = n._body.Position;
-							_nodes[idx] = n;
-						}
-						else if(n._aggMass > 0.0)
-						{
-							n._mass = n._aggMass;
-							n._com = n._aggWeightedCom / n._aggMass;
-							_nodes[idx] = n;
-						}
-					}
+						SetMass(ref n, 0.0, 0.0, 0.0, 0.0);
 				}
 			}
-
-			pool.Return(stack);
 		}
 
 		public Vector3D CalculateGravity(Body e)
 		{
-			var acc = Vector3D.Zero;
+			var stack = GetTraversalStack();
+			long visits = 0;
+			var acc = Traverse(e.Position, e.r, stack, ref visits);
 
-			// Use thread-local stack to eliminate ArrayPool contention across threads
-#pragma warning disable S2696 // Instance method intentionally sets ThreadStatic field
-			var stack = _threadLocalStack;
-
-			if(stack == null)
-			{
-				stack = new int[512];
-				_threadLocalStack = stack;
-			}
-#pragma warning restore S2696
-
-			var sp = 0;
-			stack[sp++] = _root;
-			var thetaSq = _theta * _theta;
-			long localVisits = 0;
-			var ePos = e.Position; // cache body position
-
-			while(sp > 0)
-			{
-				var idx = stack[--sp];
-				localVisits++;
-				ref var n = ref _nodes[idx]; // use ref to avoid struct copy
-
-				var mass = n._mass;
-
-				if(mass <= 0.0)
-					continue;
-
-				// Cache node center of mass
-				var com = n._com;
-				var dx = ePos.X - com.X;
-				var dy = ePos.Y - com.Y;
-				var dz = ePos.Z - com.Z;
-				var dist2 = dx * dx + dy * dy + dz * dz;
-
-				if(dist2 <= 0.0)
-					continue;
-
-				var isLeaf = !n.HasChildren && (n._body != null || n._aggMass > 0.0);
-
-				if(isLeaf || n._widthSq / dist2 < thetaSq)
-				{
-					// For leaf nodes with a body, use sum of radii for clamping
-					// For aggregated nodes, use a conservative estimate based on node width
-					double minDistSq;
-
-					if(isLeaf && n._body != null)
-					{
-						var sumR = e.r + n._body.r;
-						minDistSq = sumR * sumR;
-					}
-					else
-						// For aggregated masses, use body radius * 4 as conservative minimum
-						minDistSq = 16.0 * e.r * e.r;
-
-					var effectiveDist2 = dist2 < minDistSq
-											 ? minDistSq
-											 : dist2;
-					var effectiveDist = Math.Sqrt(effectiveDist2);
-					var invLen3 = 1.0 / (effectiveDist2 * effectiveDist);
-					var factor = -IWorld.G * mass * invLen3;
-					acc = acc + new Vector3D(factor * dx, factor * dy, factor * dz);
-				}
-				else
-				{
-					// Expand children - handle stack growth if needed
-					if(sp + 8 >= stack.Length)
-					{
-#pragma warning disable S2696
-						// Grow thread-local stack (rare case for very deep trees)
-						var newStack = new int[stack.Length * 2];
-						Array.Copy(stack, newStack, sp);
-						_threadLocalStack = stack = newStack;
-#pragma warning restore S2696
-					}
-
-					// Push all existing children
-					for(var c = 0; c < 8; c++)
-					{
-						var child = n.GetChild(c);
-						if(child >= 0)
-							stack[sp++] = child;
-					}
-				}
-			}
-
-			if(CollectDiagnostics && localVisits != 0)
-				Interlocked.Add(ref _traversalVisitCount, localVisits);
+			if(CollectDiagnostics && visits != 0)
+				Interlocked.Add(ref _traversalVisitCount, visits);
 
 			return acc;
 		}
 
+		/// <summary>
+		/// Calculates and assigns the acceleration of all bodies added to the tree.
+		/// Bodies are processed in tree order, so neighboring work items traverse nearly identical paths.
+		/// </summary>
+		public void CalculateGravityForAllBodies()
+		{
+			var count = _itemCount;
+
+			if(count == 0)
+				return;
+
+			var chunks = (count + _chunkSize - 1) / _chunkSize;
+
+			Parallel.For(0, chunks, chunk =>
+									{
+										var stack = GetTraversalStack();
+										var items = _items;
+										var bodies = _bodies;
+										var end = Math.Min(count, (chunk + 1) * _chunkSize);
+										long visits = 0;
+
+										for(var i = chunk * _chunkSize; i < end; i++)
+										{
+											ref var item = ref items[i];
+											var body = bodies[item._index];
+											body.a = Traverse(new(item._x, item._y, item._z), body.r, stack, ref visits);
+										}
+
+										if(CollectDiagnostics && visits != 0)
+											Interlocked.Add(ref _traversalVisitCount, visits);
+									});
+		}
+
 		public void Release()
 		{
+			Array.Clear(_bodies, 0, _itemCount);
+			ArrayPool<Body>.Shared.Return(_bodies);
+			ArrayPool<Item>.Shared.Return(_items);
+			ArrayPool<Item>.Shared.Return(_scratch);
+			ArrayPool<byte>.Shared.Return(_octants);
 			ArrayPool<Node>.Shared.Return(_nodes);
-			_nodes = Array.Empty<Node>();
+			_bodies = [];
+			_items = [];
+			_scratch = [];
+			_octants = [];
+			_nodes = [];
+			_itemCount = 0;
 			NodeCount = 0;
 		}
 
@@ -354,209 +299,292 @@ internal sealed partial class BarnesHut
 
 		#region Implementation
 
-		/// <summary>
-		/// Interleave 3 sets of 21 bits into a 63-bit Morton code
-		/// </summary>
-		private static ulong InterleaveBits3D(uint x, uint y, uint z)
-			=> SplitBy3(x) | (SplitBy3(y) << 1) | (SplitBy3(z) << 2);
-
-		/// <summary>
-		/// Spread 21 bits so there are 2 zero bits between each original bit
-		/// </summary>
-		private static ulong SplitBy3(uint v)
+		private static int[] GetTraversalStack()
 		{
-			ulong x = v & 0x1FFFFF; // 21 bits
-			x = (x | (x << 32)) & 0x1F00000000FFFF;
-			x = (x | (x << 16)) & 0x1F0000FF0000FF;
-			x = (x | (x << 8)) & 0x100F00F00F00F00F;
-			x = (x | (x << 4)) & 0x10C30C30C30C30C3;
-			x = (x | (x << 2)) & 0x1249249249249249;
-
-			return x;
+#pragma warning disable S2696 // Intentionally sets ThreadStatic field
+			return _threadLocalStack ??= new int[_traversalStackSize];
+#pragma warning restore S2696
 		}
+
+		// Branchless (bit 0 = X>=mid, bit 1 = Y>=mid, bit 2 = Z>=mid); positions are effectively random, so branches would mispredict
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		private static int GetOctant(in Item item, double midX, double midY, double midZ)
+			=> Unsafe.BitCast<bool, byte>(item._x >= midX) |
+			   (Unsafe.BitCast<bool, byte>(item._y >= midY) << 1) |
+			   (Unsafe.BitCast<bool, byte>(item._z >= midZ) << 2);
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		private static int SelectChildIdx(ref Node n, Vector3D pos)
+		private static void SetMass(ref Node n, double mass, double wx, double wy, double wz)
 		{
-			var midX = 0.5 * (n._minX + n._maxX);
-			var midY = 0.5 * (n._minY + n._maxY);
-			var midZ = 0.5 * (n._minZ + n._maxZ);
+			n._mass = mass;
 
-			// Compute octant index: bit 0 = X>=mid, bit 1 = Y>=mid, bit 2 = Z>=mid
-			var octant = (pos.X >= midX
-							  ? 1
-							  : 0) |
-						 (pos.Y >= midY
-							  ? 2
-							  : 0) |
-						 (pos.Z >= midZ
-							  ? 4
-							  : 0);
-
-			return n._children[octant];
+			if(mass > 0.0)
+			{
+				n._comX = wx / mass;
+				n._comY = wy / mass;
+				n._comZ = wz / mass;
+			}
+			else
+			{
+				n._comX = 0.0;
+				n._comY = 0.0;
+				n._comZ = 0.0;
+			}
 		}
 
-		private void EnsureCapacity(int min)
+		private Vector3D Traverse(Vector3D pos, double radius, int[] stack, ref long visits)
+		{
+			double ax = 0.0,
+				   ay = 0.0,
+				   az = 0.0;
+			var px = pos.X;
+			var py = pos.Y;
+			var pz = pos.Z;
+			var thetaSq = _theta * _theta;
+			// For aggregated masses, use body radius * 4 as conservative minimum distance
+			var aggregatedMinDistSq = 16.0 * radius * radius;
+			var g = IWorld.G;
+
+			// Indices are valid by construction and the stack size is bounded by the depth limit
+			ref var nodes = ref MemoryMarshal.GetArrayDataReference(_nodes);
+			ref var stackRef = ref MemoryMarshal.GetArrayDataReference(stack);
+			var sp = 0;
+			Unsafe.Add(ref stackRef, sp++) = _root;
+			long localVisits = 0;
+
+			while(sp > 0)
+			{
+				ref var n = ref Unsafe.Add(ref nodes, Unsafe.Add(ref stackRef, --sp));
+				localVisits++;
+
+				var mass = n._mass;
+
+				if(mass <= 0.0)
+					continue;
+
+				var dx = px - n._comX;
+				var dy = py - n._comY;
+				var dz = pz - n._comZ;
+				var dist2 = dx * dx + dy * dy + dz * dz;
+
+				if(dist2 <= 0.0)
+					continue;
+
+				var childCount = n._childCount;
+
+				if(childCount == 0 ||
+				   n._widthSq / dist2 < thetaSq)
+				{
+					// For single-body leaves use the sum of radii for clamping,
+					// for aggregated nodes a conservative estimate based on the body radius
+					double minDistSq;
+
+					if(n._bodyRadius >= 0.0)
+					{
+						var sumR = radius + n._bodyRadius;
+						minDistSq = sumR * sumR;
+					}
+					else
+						minDistSq = aggregatedMinDistSq;
+
+					var effectiveDist2 = dist2 < minDistSq
+											 ? minDistSq
+											 : dist2;
+					var effectiveDist = Math.Sqrt(effectiveDist2);
+					var invLen3 = 1.0 / (effectiveDist2 * effectiveDist);
+					var factor = -g * mass * invLen3;
+					ax += factor * dx;
+					ay += factor * dy;
+					az += factor * dz;
+				}
+				else
+				{
+					var child = n._first;
+
+					for(var c = 0; c < childCount; c++)
+						Unsafe.Add(ref stackRef, sp++) = child + c;
+				}
+			}
+
+			visits += localVisits;
+
+			return new(ax, ay, az);
+		}
+
+		private void Build(int nodeIdx,
+						   int start,
+						   int count,
+						   double minX,
+						   double minY,
+						   double minZ,
+						   double maxX,
+						   double maxY,
+						   double maxZ,
+						   int depth)
+		{
+			if(depth > MaxDepthReached)
+				MaxDepthReached = depth;
+
+			var widthX = Math.Max(_epsilonSize, maxX - minX);
+			var widthY = Math.Max(_epsilonSize, maxY - minY);
+			var widthZ = Math.Max(_epsilonSize, maxZ - minZ);
+			var width = Math.Max(widthX, Math.Max(widthY, widthZ));
+
+			ref var node = ref _nodes[nodeIdx];
+			node._widthSq = width * width;
+			node._mass = 0.0;
+			node._comX = 0.0;
+			node._comY = 0.0;
+			node._comZ = 0.0;
+
+			if(count <= 1 ||
+			   depth >= _maxDepth ||
+			   (widthX <= _epsilonSize && widthY <= _epsilonSize && widthZ <= _epsilonSize))
+			{
+				// Leaf: single body, empty root or aggregated bodies at the depth limit
+				node._first = start;
+				node._childCount = 0;
+				node._bodyCount = count;
+				node._bodyRadius = count == 1
+									   ? _bodies[_items[start]._index].r
+									   : -1.0;
+
+				return;
+			}
+
+			var midX = 0.5 * (minX + maxX);
+			var midY = 0.5 * (minY + maxY);
+			var midZ = 0.5 * (minZ + maxZ);
+
+			// Count bodies per octant and remember each body's octant for the scatter pass
+			var items = _items;
+			var octants = _octants;
+			var end = start + count;
+			Span<int> counts = stackalloc int[8];
+
+			for(var i = start; i < end; i++)
+			{
+				var octant = GetOctant(items[i], midX, midY, midZ);
+				octants[i] = (byte)octant;
+				counts[octant]++;
+			}
+
+			Span<int> offsets = stackalloc int[8];
+			var childCount = 0;
+			var offset = start;
+
+			for(var o = 0; o < 8; o++)
+			{
+				offsets[o] = offset;
+				offset += counts[o];
+				if(counts[o] > 0)
+					childCount++;
+			}
+
+			// Stable scatter into octant order (skipped if all bodies fall into the same octant)
+			if(childCount > 1)
+			{
+				var scratch = _scratch;
+
+				for(var i = start; i < end; i++)
+					scratch[offsets[octants[i]]++] = items[i];
+
+				Array.Copy(scratch, start, items, start, count);
+			}
+
+			// Allocate non-empty children contiguously
+			var first = NodeCount;
+			EnsureNodeCapacity(first + childCount);
+			NodeCount = first + childCount;
+
+			node = ref _nodes[nodeIdx]; // array may have been reallocated
+			node._first = first;
+			node._childCount = childCount;
+			node._bodyCount = 0;
+			node._bodyRadius = -1.0;
+
+			var childIdx = first;
+			var childStart = start;
+
+			for(var o = 0; o < 8; o++)
+			{
+				var c = counts[o];
+
+				if(c == 0)
+					continue;
+
+				var upperX = (o & 1) != 0;
+				var upperY = (o & 2) != 0;
+				var upperZ = (o & 4) != 0;
+
+				Build(childIdx++,
+					  childStart,
+					  c,
+					  upperX
+						  ? midX
+						  : minX,
+					  upperY
+						  ? midY
+						  : minY,
+					  upperZ
+						  ? midZ
+						  : minZ,
+					  upperX
+						  ? maxX
+						  : midX,
+					  upperY
+						  ? maxY
+						  : midY,
+					  upperZ
+						  ? maxZ
+						  : midZ,
+					  depth + 1);
+
+				childStart += c;
+			}
+		}
+
+		private void EnsureItemCapacity(int min)
+		{
+			if(_items.Length < min)
+			{
+				var newItems = ArrayPool<Item>.Shared.Rent(Math.Max(min, _items.Length * 2));
+				Array.Copy(_items, newItems, _itemCount);
+				ArrayPool<Item>.Shared.Return(_items);
+				_items = newItems;
+			}
+
+			if(_bodies.Length < min)
+			{
+				var newBodies = ArrayPool<Body>.Shared.Rent(_items.Length);
+				Array.Copy(_bodies, newBodies, _itemCount);
+				Array.Clear(_bodies, 0, _itemCount);
+				ArrayPool<Body>.Shared.Return(_bodies);
+				_bodies = newBodies;
+			}
+
+			if(_scratch.Length < min)
+			{
+				ArrayPool<Item>.Shared.Return(_scratch);
+				_scratch = ArrayPool<Item>.Shared.Rent(_items.Length);
+			}
+
+			if(_octants.Length < min)
+			{
+				ArrayPool<byte>.Shared.Return(_octants);
+				_octants = ArrayPool<byte>.Shared.Rent(_items.Length);
+			}
+		}
+
+		private void EnsureNodeCapacity(int min)
 		{
 			if(_nodes.Length >= min)
 				return;
 
-			var newArr = ArrayPool<Node>.Shared.Rent(Math.Max(min, _nodes.Length * 2));
-			Array.Copy(_nodes, newArr, NodeCount);
+			var newNodes = ArrayPool<Node>.Shared.Rent(Math.Max(min, _nodes.Length * 2));
+			Array.Copy(_nodes, newNodes, NodeCount);
 			ArrayPool<Node>.Shared.Return(_nodes);
-			_nodes = newArr;
-		}
-
-		private int NewNode(double minX, double minY, double minZ, double maxX, double maxY, double maxZ)
-		{
-			var idx = NodeCount;
-			EnsureCapacity(idx + 1);
-			var n = new Node
-					{
-						_minX = minX,
-						_minY = minY,
-						_minZ = minZ,
-						_maxX = maxX,
-						_maxY = maxY,
-						_maxZ = maxZ,
-						_widthSq = 0.0,
-						_body = null,
-						_count = 0,
-						_mass = 0.0,
-						_com = default,
-						_aggMass = 0.0,
-						_aggWeightedCom = default
-					};
-			// Initialize all children to -1
-			for(var i = 0; i < 8; i++)
-				n._children[i] = -1;
-			_nodes[idx] = n;
-			NodeCount++;
-
-			return idx;
-		}
-
-		private void Insert(int idx, Body e, int depth)
-		{
-			// Iterative insertion with explicit stack to avoid recursion overhead
-			var pool = ArrayPool<(int idx, Body body, int depth, int state)>.Shared;
-			var stack = pool.Rent(128);
-			var sp = 0;
-			stack[sp++] = (idx, e, depth, 0);
-
-			while(sp > 0)
-			{
-				(var currentIdx, var currentBody, var currentDepth, var state) = stack[--sp];
-
-				if(currentDepth > MaxDepthReached)
-					MaxDepthReached = currentDepth;
-
-				ref var n = ref _nodes[currentIdx];
-
-				if(state == 0)
-				{
-					n._count++;
-
-					if(!n.HasChildren &&
-					   n._body == null &&
-					   n._aggMass > 0.0)
-					{
-						n._aggMass += currentBody.m;
-						n._aggWeightedCom += currentBody.m * currentBody.Position;
-
-						continue;
-					}
-
-					if(!n.HasChildren &&
-					   n._body == null &&
-					   n._count == 1)
-					{
-						n._body = currentBody;
-
-						continue;
-					}
-
-					if(!n.HasChildren)
-					{
-						var widthX = Math.Max(_epsilonSize, n._maxX - n._minX);
-						var widthY = Math.Max(_epsilonSize, n._maxY - n._minY);
-						var widthZ = Math.Max(_epsilonSize, n._maxZ - n._minZ);
-
-						if(currentDepth >= _maxDepth ||
-						   (widthX <= _epsilonSize && widthY <= _epsilonSize && widthZ <= _epsilonSize))
-						{
-							if(n._body != null)
-							{
-								n._aggMass += n._body.m;
-								n._aggWeightedCom += n._body.m * n._body.Position;
-								n._body = null;
-							}
-
-							n._aggMass += currentBody.m;
-							n._aggWeightedCom += currentBody.m * currentBody.Position;
-
-							continue;
-						}
-
-						// Need to subdivide - push current task back with state=1
-						if(sp + 2 >= stack.Length)
-						{
-							var bigger = pool.Rent(stack.Length * 2);
-							Array.Copy(stack, bigger, sp);
-							pool.Return(stack);
-							stack = bigger;
-						}
-
-						Subdivide(currentIdx);
-						n = ref _nodes[currentIdx]; // refresh ref after subdivide
-
-						if(n._body != null)
-						{
-							var prev = n._body;
-							n._body = null;
-							n._count--;
-
-							var childIdx = SelectChildIdx(ref n, prev.Position);
-							stack[sp++] = (childIdx, prev, currentDepth + 1, 0);
-						}
-					}
-
-					// Push current body insertion into appropriate child
-					n = ref _nodes[currentIdx]; // refresh
-					var currentChildIdx = SelectChildIdx(ref n, currentBody.Position);
-					stack[sp++] = (currentChildIdx, currentBody, currentDepth + 1, 0);
-				}
-			}
-
-			pool.Return(stack);
-		}
-
-		private void Subdivide(int idx)
-		{
-			ref var n = ref _nodes[idx];
-			var midX = 0.5 * (n._minX + n._maxX);
-			var midY = 0.5 * (n._minY + n._maxY);
-			var midZ = 0.5 * (n._minZ + n._maxZ);
-
-			// Create 8 octant children
-			n._children[0] = NewNode(n._minX, n._minY, n._minZ, midX, midY, midZ); // X<, Y<, Z<
-			n._children[1] = NewNode(midX, n._minY, n._minZ, n._maxX, midY, midZ); // X>=, Y<, Z<
-			n._children[2] = NewNode(n._minX, midY, n._minZ, midX, n._maxY, midZ); // X<, Y>=, Z<
-			n._children[3] = NewNode(midX, midY, n._minZ, n._maxX, n._maxY, midZ); // X>=, Y>=, Z<
-			n._children[4] = NewNode(n._minX, n._minY, midZ, midX, midY, n._maxZ); // X<, Y<, Z>=
-			n._children[5] = NewNode(midX, n._minY, midZ, n._maxX, midY, n._maxZ); // X>=, Y<, Z>=
-			n._children[6] = NewNode(n._minX, midY, midZ, midX, n._maxY, n._maxZ); // X<, Y>=, Z>=
-			n._children[7] = NewNode(midX, midY, midZ, n._maxX, n._maxY, n._maxZ); // X>=, Y>=, Z>=
-		}
-
-		private void Accumulate(ref double mass, ref Vector3D wcom, int childIdx)
-		{
-			if(childIdx < 0)
-				return;
-
-			var c = _nodes[childIdx];
-			mass += c._mass;
-			wcom += c._mass * c._com;
+			_nodes = newNodes;
 		}
 
 		#endregion

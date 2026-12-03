@@ -60,12 +60,15 @@ internal sealed partial class BarnesHut : SimulationEngine.IComputation
 		var theta = ComputeTheta(allBodies, minX, minY, minZ, maxX, maxY, maxZ);
 
 		var tree = new Tree(new(minX, minY, minZ), new(maxX, maxY, maxZ), theta, n);
-		// Presort by Morton-order for better locality
 		tree.AddRange(allBodies);
 		tree.ComputeMassDistribution();
 		tree.CollectDiagnostics = false;
-		// Update diagnostics locally
-		Parallel.For(0, bodiesToUpdate.Count, i => { bodiesToUpdate[i].a = tree.CalculateGravity(bodiesToUpdate[i]); });
+
+		if(ReferenceEquals(allBodies, bodiesToUpdate))
+			// Traverse in tree order for better cache locality
+			tree.CalculateGravityForAllBodies();
+		else
+			Parallel.For(0, bodiesToUpdate.Count, i => { bodiesToUpdate[i].a = tree.CalculateGravity(bodiesToUpdate[i]); });
 
 		diagnostics.SetField("Strategy", "Barnes-Hut");
 		diagnostics.SetField("Nodes", tree.NodeCount);
