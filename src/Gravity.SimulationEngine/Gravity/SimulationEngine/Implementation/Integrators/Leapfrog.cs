@@ -17,7 +17,7 @@ internal sealed class Leapfrog : SimulationEngine.IIntegrator
 		var n = bodies.Count;
 		// a(t)
 		computation(bodies);
-		// Kick half step
+		// Kick half step, then drift full step
 		Parallel.For(0, n, i =>
 						   {
 							   var b = bodies[i];
@@ -27,15 +27,6 @@ internal sealed class Leapfrog : SimulationEngine.IIntegrator
 								   return;
 
 							   b.v += b.a * (0.5 * dtInSeconds);
-						   });
-		// Drift full step
-		Parallel.For(0, n, i =>
-						   {
-							   var b = bodies[i];
-
-							   if(b.IsAbsorbed)
-								   return;
-
 							   b.Position += b.v * dtInSeconds;
 						   });
 		// a(t+dt)
